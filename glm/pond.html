@@ -1,0 +1,703 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>无垠湖面 · 昼夜光影</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #05080f; }
+  canvas { display: block; }
+  .panel {
+    position: fixed; left: 16px; bottom: 16px;
+    color: rgba(230,245,235,0.85); font-size: 13px;
+    background: rgba(8,16,24,0.5); padding: 12px 16px; border-radius: 14px;
+    backdrop-filter: blur(10px); user-select: none;
+    font-family: "SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;
+    display: flex; flex-direction: column; gap: 8px; min-width: 220px;
+  }
+  .panel label { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .panel input[type=range] { width: 150px; vertical-align: middle; }
+  .panel .hour { font-variant-numeric: tabular-nums; color: #ffd9a0; font-weight: 600; }
+  .panel .row { display: flex; align-items: center; gap: 6px; }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <label>时刻 <span class="hour" id="hourLabel">08:00</span></label>
+    <input id="hourSlider" type="range" min="0" max="24" step="0.05" value="8" />
+    <label class="row"><input id="autoDay" type="checkbox" /> 自动昼夜循环</label>
+  </div>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.128.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.128.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const MAX_DROPS = 26;
+let SUN_DIR = new THREE.Vector3(0.5, 0.62, 0.4).normalize();
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputEncoding = THREE.sRGBEncoding;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 400);
+camera.position.set(9, 5, 10);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 4;
+controls.maxDistance = 45;
+controls.maxPolarAngle = Math.PI * 0.49;
+controls.zoomSpeed = 0.15;
+controls.rotateSpeed = 0.7;
+controls.target.set(0, 0.4, 0);
+controls.update();
+
+/* ============ 昼夜感知的天空函数（dawn/day/dusk/night） ============ */
+const skyGLSL = `
+vec3 skyColor(vec3 dir, vec3 sunDir) {
+  float sy = clamp(sunDir.y, -0.2, 1.0);
+  float day  = smoothstep(-0.05, 0.20, sy);
+  float dusk = smoothstep(0.28, 0.0, sy) * smoothstep(-0.15, 0.02, sy);
+  float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 nHor = vec3(0.05, 0.07, 0.12), nZen = vec3(0.01, 0.02, 0.05);
+  vec3 dHor = vec3(0.80, 0.86, 0.92), dZen = vec3(0.40, 0.62, 0.90);
+  vec3 sky = mix(mix(nHor,nZen,pow(t,0.6)), mix(dHor,dZen,pow(t,0.7)), day);
+  float s = max(dot(normalize(dir), normalize(sunDir)), 0.0);
+  sky = mix(sky, vec3(1.0,0.45,0.20), dusk * pow(s, 2.0) * 0.85);
+  sky += vec3(1.0,0.9,0.7) * pow(s, 2200.0) * (0.4 + 0.9*day);
+  sky += vec3(1.0,0.8,0.55) * pow(s, 16.0) * (0.12 + 0.22*day);
+  return sky;
+}
+`;
+
+/* ============ 天空穹顶 ============ */
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false,
+  uniforms: { uSunDir: { value: SUN_DIR } },
+  vertexShader: `varying vec3 vWorldPos;
+    void main(){ vWorldPos=(modelMatrix*vec4(position,1.0)).xyz;
+    gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `varying vec3 vWorldPos; uniform vec3 uSunDir;
+    ${skyGLSL}
+    void main(){ gl_FragColor=vec4(skyColor(normalize(vWorldPos-cameraPosition),uSunDir),1.0); }`
+});
+const skyDome = new THREE.Mesh(new THREE.SphereGeometry(150, 32, 16), skyMat);
+scene.add(skyDome);
+
+/* ============ 水面着色器（含昼夜+远雾无垠） ============ */
+const drops = [];
+for (let i = 0; i < MAX_DROPS; i++) drops.push(new THREE.Vector4(0, 0, -1000, 0));
+const waterUniforms = {
+  uTime: { value: 0 }, uSunDir: { value: SUN_DIR }, uDrops: { value: drops },
+    uWaterDeep: { value: new THREE.Vector3(0.04, 0.14, 0.10) },
+  uWaterShallow: { value: new THREE.Vector3(0.10, 0.26, 0.17) }
+};
+const waterVS = `
+  uniform float uTime; uniform vec4 uDrops[NUM_DROPS];
+  varying vec3 vWorldPos; varying vec3 vNormal; varying vec3 vViewDir; varying float vHeight;
+  float waveHeight(vec2 pos, float t){
+    float h=0.018*sin(pos.x*0.8+t*0.7)*cos(pos.y*0.7+t*0.55);
+    h+=0.012*sin((pos.x+pos.y)*1.3-t*0.9);
+    for(int i=0;i<NUM_DROPS;i++){
+      vec4 d=uDrops[i]; float dt=t-d.z;
+      if(dt>0.0&&dt<9.0){
+        float r=distance(pos,d.xy); float front=1.9*dt;
+        float ring=exp(-pow((r-front)*1.6,2.0));
+        float phase=r*4.2-t*5.2; float decay=exp(-dt*0.42); float radial=1.0/(1.0+r*0.28);
+        h+=d.w*sin(phase)*ring*decay*radial;
+      }
+    }
+    return h;
+  }
+  void main(){
+    vec3 pos=position; float h=waveHeight(pos.xz,uTime); pos.y+=h;
+    float e=0.12; float hx=waveHeight(pos.xz+vec2(e,0.0),uTime); float hz=waveHeight(pos.xz+vec2(0.0,e),uTime);
+    vec3 normal=normalize(vec3((h-hx)/e,1.0,(h-hz)/e));
+    vec4 wp=modelMatrix*vec4(pos,1.0); vWorldPos=wp.xyz;
+    vNormal=normalize(mat3(modelMatrix)*normal); vViewDir=normalize(cameraPosition-vWorldPos); vHeight=h;
+    gl_Position=projectionMatrix*viewMatrix*wp;
+  }`;
+const waterFS = `
+  uniform float uTime; uniform vec3 uSunDir; uniform vec3 uWaterDeep; uniform vec3 uWaterShallow;
+  varying vec3 vWorldPos; varying vec3 vNormal; varying vec3 vViewDir; varying float vHeight;
+  ${skyGLSL}
+  float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+  float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.0-2.0*f);
+    return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);}
+  float fbm(vec2 p){float v=0.0,a=0.5;for(int i=0;i<4;i++){v+=a*noise(p);p*=2.0;a*=0.5;}return v;}
+  void main(){
+    vec3 N=normalize(vNormal); vec3 V=normalize(vViewDir); vec3 L=normalize(uSunDir);
+    float day = smoothstep(-0.05, 0.20, L.y);
+    float fresnel=pow(1.0-max(dot(N,V),0.0),5.0); fresnel=mix(0.02,1.0,fresnel);
+    vec3 reflColor=skyColor(reflect(-V,N),L);
+    vec3 Rf=refract(-V,N,1.0/1.33); float depth=2.6; float tStep=depth/max(Rf.y,0.08);
+    vec3 fp=vWorldPos+Rf*tStep; float n=fbm(fp.xz*1.4), n2=fbm(fp.xz*0.5+5.0);
+    vec3 fc=mix(vec3(0.34,0.29,0.20),vec3(0.16,0.14,0.09),n);
+    fc=mix(fc,vec3(0.07,0.14,0.07),smoothstep(0.4,0.8,n2));
+    float absorb=exp(-tStep*0.55); fc*=absorb; fc=mix(fc,uWaterDeep,1.0-absorb);
+    fc = max(fc, vec3(0.055, 0.11, 0.09)); // 最低亮度，俯瞰不黑
+    fc *= (0.25 + 0.75*day);                                   // 夜间池底变暗
+    vec3 water=mix(fc,reflColor,fresnel);
+    water=mix(water,uWaterShallow*0.5,0.12);
+    vec3 H=normalize(V+L); float spec=pow(max(dot(N,H),0.0),140.0);
+    water+=vec3(1.0,0.97,0.9)*spec*0.9*(0.2+0.8*day);
+    water+=vec3(0.04,0.06,0.05)*max(vHeight,0.0)*4.0;
+    water *= (0.45 + 0.55*day); // 夜底放宽，俯瞰不会黑屏
+    // 远雾→天际，形成无垠湖面
+    float dist=length(vWorldPos.xz-cameraPosition.xz);
+    float fog=smoothstep(22.0,52.0,dist);
+    vec3 horDir=normalize(vec3(V.x,0.02,V.z));
+    water=mix(water, skyColor(horDir,L), fog);
+    gl_FragColor=vec4(water,1.0);
+  }`;
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: waterUniforms, vertexShader: waterVS, fragmentShader: waterFS,
+  defines: { NUM_DROPS: MAX_DROPS }
+});
+const waterGeo = new THREE.PlaneGeometry(100, 100, 300, 300);
+waterGeo.rotateX(-Math.PI / 2);
+const water = new THREE.Mesh(waterGeo, waterMat);
+water.position.y = 0.03;
+scene.add(water);
+
+/* ============ 光照（每帧随时刻更新） ============ */
+const ambient = new THREE.AmbientLight(0x9fbcd0, 0.55);
+scene.add(ambient);
+const sunLight = new THREE.DirectionalLight(0xfff2d8, 1.15);
+scene.add(sunLight);
+scene.add(new THREE.HemisphereLight(0xbfd6ff, 0x2a3a22, 0.4));
+
+/* ============ 工具函数 ============ */
+function smoothstep(a, b, x) { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
+function rand(a, b) { return a + Math.random() * (b - a); }
+
+/* ============ 荷叶纹理 ============ */
+function makeLeafTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(128, 128, 8, 128, 128, 128);
+  g.addColorStop(0, '#4a7a2c'); g.addColorStop(0.55, '#356021'); g.addColorStop(1, '#1f3d12');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 256, 256);
+  ctx.strokeStyle = 'rgba(18,38,12,0.55)'; ctx.lineWidth = 2;
+  for (let i = 0; i < 18; i++) { const a = (i / 18) * Math.PI * 2;
+    ctx.beginPath(); ctx.moveTo(128, 128); ctx.lineTo(128 + Math.cos(a) * 124, 128 + Math.sin(a) * 124); ctx.stroke(); }
+  ctx.strokeStyle = 'rgba(30,60,20,0.25)'; ctx.lineWidth = 1;
+  for (let i = 0; i < 36; i++) { const a = (i / 36) * Math.PI * 2;
+    ctx.beginPath(); ctx.moveTo(128, 128); ctx.lineTo(128 + Math.cos(a) * 122, 128 + Math.sin(a) * 122); ctx.stroke(); }
+  ctx.strokeStyle = 'rgba(50,90,30,0.12)';
+  for (let r = 24; r < 126; r += 18) { ctx.beginPath(); ctx.arc(128, 128, r, 0, Math.PI * 2); ctx.stroke(); }
+  const cg = ctx.createRadialGradient(128, 128, 2, 128, 128, 20);
+  cg.addColorStop(0, 'rgba(20,40,15,0.6)'); cg.addColorStop(1, 'rgba(20,40,15,0)');
+  ctx.fillStyle = cg; ctx.beginPath(); ctx.arc(128, 128, 20, 0, Math.PI * 2); ctx.fill();
+  const img = ctx.getImageData(0, 0, 256, 256);
+  for (let i = 0; i < img.data.length; i += 4) { const nv = (Math.random() - 0.5) * 22;
+    img.data[i] += nv; img.data[i + 1] += nv; img.data[i + 2] += nv; }
+  ctx.putImageData(img, 0, 0);
+  return new THREE.CanvasTexture(c);
+}
+
+/* ============ 3D 碗状荷叶几何 ============ */
+function leafY(r, angle) {
+  let y = -0.035 * (1 - r);
+  y += 0.22 * Math.pow(smoothstep(0.55, 1.0, r), 1.6);
+  y += 0.045 * Math.sin(angle * 11) * Math.pow(smoothstep(0.82, 1.0, r), 2);
+  return y;
+}
+function createLotusLeaf(radius) {
+  const geo = new THREE.CircleGeometry(radius, 72); geo.rotateX(-Math.PI / 2);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    const r = Math.min(1, Math.sqrt(x * x + z * z) / radius);
+    pos.setY(i, leafY(r, Math.atan2(z, x)));
+  }
+  pos.needsUpdate = true; geo.computeVertexNormals();
+  return geo;
+}
+
+const leafTex = makeLeafTexture();
+const leafMat = new THREE.MeshStandardMaterial({ map: leafTex, roughness: 0.55, metalness: 0, side: THREE.DoubleSide });
+const beadMat = new THREE.MeshPhysicalMaterial({
+  color: 0xeafff4, roughness: 0.08, metalness: 0,
+  transparent: true, opacity: 0.45, transmission: 0.6, clearcoat: 1, clearcoatRoughness: 0.05, ior: 1.4
+});
+const beadGeo = new THREE.SphereGeometry(1, 10, 10);
+
+/* ============ 分段链式茎杆 ============ */
+const lotusStemMat = new THREE.MeshStandardMaterial({ color: 0x4a6b2e, roughness: 0.85, metalness: 0 });
+const stemMat = new THREE.MeshStandardMaterial({ color: 0x335522, roughness: 0.8, metalness: 0 });
+const catkinMat = new THREE.MeshStandardMaterial({ color: 0x3a2412, roughness: 0.95, metalness: 0 });
+const bladeMat = new THREE.MeshStandardMaterial({ color: 0x4a7a2e, roughness: 0.7, metalness: 0, side: THREE.DoubleSide });
+
+function makeChainedStem(height, segCount, rTop, rBot, mat, bendDir, bendPerSeg) {
+  const grp = new THREE.Group();
+  const segLen = height / segCount;
+  const segs = [];
+  let parent = grp;
+  for (let i = 0; i < segCount; i++) {
+    const seg = new THREE.Group();
+    const f0 = i / segCount, f1 = (i + 1) / segCount;
+    const cyl = new THREE.Mesh(
+      new THREE.CylinderGeometry(rBot + (rTop - rBot) * f1, rBot + (rTop - rBot) * f0, segLen, 6), mat);
+    cyl.position.y = segLen / 2; seg.add(cyl);
+    seg.position.y = (i === 0) ? 0 : segLen;
+    const baseZ = Math.cos(bendDir) * bendPerSeg, baseX = Math.sin(bendDir) * bendPerSeg;
+    seg.rotation.z = baseZ; seg.rotation.x = baseX;
+    seg.userData = { baseZ, baseX };
+    parent.add(seg); segs.push(seg); parent = seg;
+  }
+  const top = new THREE.Group(); top.position.y = segLen; parent.add(top);
+  return { group: grp, top, segs };
+}
+
+const swayPlants = [];
+
+/* ============ 荷花 / 花苞 / 莲蓬 ============ */
+function makePetalTexture() {
+  const c = document.createElement('canvas'); c.width = 64; c.height = 128;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, 128);
+  g.addColorStop(0, '#f2a3b6'); g.addColorStop(0.42, '#fff6ee'); g.addColorStop(1, '#f7dfe6');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 64, 128);
+  const eg = ctx.createLinearGradient(0, 0, 64, 0);
+  eg.addColorStop(0, 'rgba(225,140,165,0.55)'); eg.addColorStop(0.5, 'rgba(0,0,0,0)'); eg.addColorStop(1, 'rgba(225,140,165,0.55)');
+  ctx.fillStyle = eg; ctx.fillRect(0, 0, 64, 128);
+  ctx.strokeStyle = 'rgba(205,115,140,0.3)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(32, 0); ctx.lineTo(32, 128); ctx.stroke();
+  return new THREE.CanvasTexture(c);
+}
+const petalTex = makePetalTexture();
+const petalMat = new THREE.MeshStandardMaterial({ map: petalTex, roughness: 0.45, metalness: 0, side: THREE.DoubleSide, transparent: true });
+const receptMat = new THREE.MeshStandardMaterial({ color: 0xf3cf5e, roughness: 0.55 });
+const stamenMat = new THREE.MeshStandardMaterial({ color: 0xffe680, roughness: 0.5 });
+const seedPodMat = new THREE.MeshStandardMaterial({ color: 0x88a84a, roughness: 0.5, metalness: 0 });
+const seedDotMat = new THREE.MeshStandardMaterial({ color: 0x2e3b1a, roughness: 0.8 });
+const budMat = new THREE.MeshStandardMaterial({ color: 0xe89ab0, roughness: 0.5, metalness: 0 });
+const budBaseMat = new THREE.MeshStandardMaterial({ color: 0x6b8e3a, roughness: 0.7 });
+
+function makePetal(height, width) {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  shape.quadraticCurveTo(width, height * 0.45, 0, height);
+  shape.quadraticCurveTo(-width, height * 0.45, 0, 0);
+  const geo = new THREE.ShapeGeometry(shape, 10);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    pos.setZ(i, -0.05 * Math.sin(Math.PI * y / height));
+  }
+  pos.needsUpdate = true; geo.computeVertexNormals();
+  return geo;
+}
+const petalGeoBig = makePetal(0.22, 0.075);
+const petalGeoSmall = makePetal(0.15, 0.055);
+
+// 三瓣小花瓣 (用于内层)
+const petalGeoInner = makePetal(0.1, 0.04);
+
+// 完全盛开的荷花（3层，更丰富）
+function makeBloomedFlower() {
+  const g = new THREE.Group();
+  // 外层 8 瓣，大幅度外倾
+  for (let i = 0; i < 8; i++) {
+    const p = new THREE.Mesh(petalGeoBig, petalMat);
+    p.rotation.y = (i / 8) * Math.PI * 2 + Math.random() * 0.08;
+    p.rotation.x = -0.85; p.position.y = 0.02;
+    g.add(p);
+  }
+  // 中层 7 瓣，中度展开
+  for (let i = 0; i < 7; i++) {
+    const p = new THREE.Mesh(petalGeoSmall, petalMat);
+    p.rotation.y = (i / 7) * Math.PI * 2 + 0.25;
+    p.rotation.x = -0.48; p.position.y = 0.07;
+    g.add(p);
+  }
+  // 内层 5 瓣，半合护心
+  for (let i = 0; i < 5; i++) {
+    const p = new THREE.Mesh(petalGeoInner, petalMat);
+    p.rotation.y = (i / 5) * Math.PI * 2 + 0.1;
+    p.rotation.x = -0.28; p.position.y = 0.11;
+    g.add(p);
+  }
+  // 花托（黄绿色扁球）
+  const recept = new THREE.Mesh(new THREE.SphereGeometry(0.055, 16, 12), receptMat);
+  recept.scale.y = 0.5; recept.position.y = 0.14; g.add(recept);
+  // 雄蕊围绕
+  for (let i = 0; i < 22; i++) {
+    const a = (i / 22) * Math.PI * 2, r = 0.04;
+    const st = new THREE.Mesh(new THREE.SphereGeometry(0.007, 6, 6), stamenMat);
+    st.position.set(Math.cos(a) * r, 0.15, Math.sin(a) * r); g.add(st);
+  }
+  return g;
+}
+
+// 紧闭花苞
+function makeBud() {
+  const g = new THREE.Group();
+  const pts = []; const H = 0.2, R = 0.058;
+  for (let i = 0; i <= 22; i++) {
+    const tt = i / 22;
+    const r = R * Math.sin(Math.PI * Math.pow(tt, 0.78));
+    pts.push(new THREE.Vector2(Math.max(r, 0.001), tt * H));
+  }
+  g.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 22), budMat));
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2;
+    const sepal = new THREE.Mesh(makePetal(0.09, 0.05), budBaseMat);
+    sepal.rotation.y = a; sepal.rotation.x = -0.2; sepal.position.y = 0.02;
+    g.add(sepal);
+  }
+  return g;
+}
+
+// 半开荷苞（含苞待放，顶部花瓣初绽）
+function makeHalfOpenBud() {
+  const g = new THREE.Group();
+  // 下半部紧闭苞身
+  const pts = []; const H = 0.18, R = 0.055;
+  for (let i = 0; i <= 22; i++) {
+    const tt = i / 22;
+    const r = R * Math.sin(Math.PI * Math.min(tt, 0.65) * 1.2);
+    pts.push(new THREE.Vector2(Math.max(r, 0.001), tt * H));
+  }
+  g.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 22), budMat));
+  // 萼片基（裹住下半）
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2;
+    const sepal = new THREE.Mesh(makePetal(0.08, 0.05), budBaseMat);
+    sepal.rotation.y = a; sepal.rotation.x = -0.12; sepal.position.y = 0.01;
+    g.add(sepal);
+  }
+  // 顶部初绽的 5 片小花瓣
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2 + Math.random() * 0.12;
+    const pp = new THREE.Mesh(petalGeoSmall, petalMat);
+    pp.rotation.y = a; pp.rotation.x = -0.7; pp.position.y = 0.1;
+    g.add(pp);
+  }
+  return g;
+}
+
+// 莲蓬（封顶平面 + 斐波那契螺旋种子 + 清晰大颗）
+function makeSeedPod() {
+  const g = new THREE.Group();
+  const baseR = 0.05, topR = 0.15, podH = 0.095, baseY = 0.005;
+  const topY = baseY + podH;
+
+  // 瓮形主体 + 微凸封顶（莲蓬标志性平面顶）
+  const pts = [];
+  for (let i = 0; i <= 18; i++) {
+    const t = i / 18;
+    const eased = Math.pow(t, 0.52);
+    pts.push(new THREE.Vector2(baseR + (topR - baseR) * eased, baseY + eased * podH));
+  }
+  // 顶面封口：从边缘几乎平直收至中心，仅微微隆起
+  for (let i = 1; i <= 8; i++) {
+    const t = i / 8;
+    const r = topR * (1 - t);
+    const dome = 0.014 * (2 * t - t * t);
+    pts.push(new THREE.Vector2(Math.max(r, 0.002), topY + dome));
+  }
+  g.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 48), seedPodMat));
+
+  // 种子：卵形（底圆顶尖）+ 凹坑环 + 斐波那契螺旋分布
+  const seedR = 0.015, seedH = 0.028;
+  const seedGeo = (() => {
+    const sp = [];
+    for (let i = 0; i <= 14; i++) {
+      const tt = i / 14;
+      sp.push(new THREE.Vector2(Math.max(seedR * Math.sin(Math.PI * Math.pow(tt, 0.62)), 0.001), tt * seedH));
+    }
+    return new THREE.LatheGeometry(sp, 16);
+  })();
+  const seedMat1 = new THREE.MeshStandardMaterial({ color: 0xc8b45c, roughness: 0.38 });
+  const seedMat2 = new THREE.MeshStandardMaterial({ color: 0xb6a04a, roughness: 0.42 });
+  const tipMat = new THREE.MeshStandardMaterial({ color: 0x5a4520, roughness: 0.6 });
+  const tipGeo = new THREE.SphereGeometry(0.0028, 8, 6);
+  const pitRingGeo = new THREE.TorusGeometry(seedR * 1.12, 0.0028, 6, 16);
+  const pitRingMat = new THREE.MeshStandardMaterial({ color: 0x3a5a1e, roughness: 0.85 });
+  const seedN = 18;
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < seedN; i++) {
+    const t = (i + 0.5) / seedN;
+    const r = topR * 0.84 * Math.sqrt(t);
+    const a = i * goldenAngle + 0.4;
+    const x = Math.cos(a) * r, z = Math.sin(a) * r;
+    const distRatio = Math.min(1, r / topR);
+    const surfY = topY + 0.014 * (1 - distRatio * distRatio);
+    const sc = rand(0.9, 1.1);
+    // 凹坑环（深色细环，模拟莲蓬蜂窝状凹坑边缘）
+    const ring = new THREE.Mesh(pitRingGeo, pitRingMat);
+    ring.rotation.x = Math.PI / 2;
+    ring.position.set(x, surfY + 0.002, z);
+    ring.scale.setScalar(sc);
+    g.add(ring);
+    // 卵形种子（半嵌入顶面，仅上半露出）
+    const m = new THREE.Mesh(seedGeo, i % 2 === 0 ? seedMat1 : seedMat2);
+    m.scale.setScalar(sc);
+    m.position.set(x, surfY - seedH * 0.3, z);
+    g.add(m);
+    // 种子顶端暗点（柱头残痕）
+    const tip = new THREE.Mesh(tipGeo, tipMat);
+    tip.position.set(x, surfY + seedH * 0.7 * sc, z);
+    g.add(tip);
+  }
+
+  // 底部残萼（短小褐色桩）
+  const stubMat = new THREE.MeshStandardMaterial({ color: 0x7a5a3a, roughness: 0.85 });
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2 + rand(-0.1, 0.1), r = baseR + 0.006;
+    const stub = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.0038, 0.01, 6), stubMat);
+    stub.position.set(Math.cos(a) * r, 0.006, Math.sin(a) * r);
+    stub.rotation.z = Math.cos(a) * 0.2; stub.rotation.x = Math.sin(a) * 0.2;
+    g.add(stub);
+  }
+  return g;
+}
+
+/* ============ 荷叶植株 ============ */
+function makeLotusPlant(leafRadius, stemHeight, flowerType) {
+  const { group, top, segs } = makeChainedStem(stemHeight, 6, 0.012, 0.021, lotusStemMat, Math.random() * Math.PI * 2, rand(0.025, 0.07));
+  const leaf = new THREE.Mesh(createLotusLeaf(leafRadius), leafMat);
+  top.add(leaf);
+  // 荷花/花苞/莲蓬：花茎从叶缘外侧长出，避开叶面，同根并生
+  let extraSegs = null;
+  if (flowerType && flowerType !== 'none') {
+    const fAng = Math.random() * Math.PI * 2;
+    const fOff = leafRadius * rand(1.3, 1.45); // 叶缘外足够远，无论吸水还是摇曳都不穿叶
+    const fstemHeightMult = flowerType === 'seedpod' ? rand(1.55, 1.85) : rand(1.3, 1.55);
+    const fstem = makeChainedStem(stemHeight * fstemHeightMult, 5, 0.009, 0.014, lotusStemMat, fAng, rand(0.03, 0.06));
+    let crown;
+    if (flowerType === 'bloom') crown = makeBloomedFlower();
+    else if (flowerType === 'bud') crown = makeBud();
+    else if (flowerType === 'halfopen') crown = makeHalfOpenBud();
+    else crown = makeSeedPod();
+    fstem.top.add(crown);
+    fstem.group.position.set(Math.cos(fAng) * fOff, 0, Math.sin(fAng) * fOff);
+    group.add(fstem.group);
+    extraSegs = fstem.segs;
+  }
+  // 叶面水珠：大珠可滚动 + 小珠静态
+  const movers = [];
+  const bigN = 2 + Math.floor(Math.random() * 2);
+  for (let i = 0; i < bigN; i++) {
+    const bead = new THREE.Mesh(beadGeo, beadMat);
+    const bs = rand(0.045, 0.062);
+    bead.scale.set(bs, bs * 0.8, bs);
+    const x = rand(-0.25, 0.25) * leafRadius, z = rand(-0.25, 0.25) * leafRadius;
+    bead.position.set(x, leafY(Math.min(1, Math.sqrt(x * x + z * z) / leafRadius), Math.atan2(z, x)) + bs * 0.7, z);
+    leaf.add(bead);
+    movers.push({ bead, x, z, vx: rand(-0.02, 0.02), vz: rand(-0.02, 0.02), bs });
+  }
+  const smallN = 5 + Math.floor(Math.random() * 4);
+  for (let i = 0; i < smallN; i++) {
+    const a = Math.random() * Math.PI * 2, rr = Math.random() * 0.72 * leafRadius;
+    const bead = new THREE.Mesh(beadGeo, beadMat);
+    const bs = rand(0.012, 0.026);
+    bead.scale.set(bs, bs * 0.92, bs);
+    bead.position.set(Math.cos(a) * rr, leafY(Math.min(1, rr / leafRadius), a) + bs * 0.7, Math.sin(a) * rr);
+    leaf.add(bead);
+  }
+  group.userData = { segs, phase: Math.random() * 6.28, freq: rand(0.7, 1.1), swayScale: rand(0.8, 1.3), extra: extraSegs, leaf, leafRadius, movers };
+  return group;
+}
+// 摆放时避免荷叶/香蒲相互穿插
+const placed = [];
+function findSpot(minR, maxR, clearR) {
+  for (let k = 0; k < 40; k++) {
+    const a = Math.random() * Math.PI * 2, r = rand(minR, maxR);
+    const x = Math.cos(a) * r, z = Math.sin(a) * r;
+    let ok = true;
+    for (const p of placed) {
+      if (Math.hypot(p.x - x, p.z - z) < p.r + clearR) { ok = false; break; }
+    }
+    if (ok) { placed.push({ x, z, r: clearR }); return { x, z }; }
+  }
+  const a = Math.random() * Math.PI * 2, r = rand(minR, maxR);
+  return { x: Math.cos(a) * r, z: Math.sin(a) * r };
+}
+const flowerTypes = ['none', 'bloom', 'bloom', 'halfopen', 'bud', 'seedpod', 'seedpod', 'seedpod', 'halfopen', 'none'];
+for (let i = 0; i < 7; i++) {
+  const ft = flowerTypes[Math.floor(Math.random() * flowerTypes.length)];
+  const lr = rand(0.48, 0.78);
+  const p = makeLotusPlant(lr, rand(0.5, 0.72), ft);
+  const spot = findSpot(2.5, 7.5, lr * 1.55 + 0.25);
+  p.position.set(spot.x, 0.04, spot.z);
+  p.rotation.y = Math.random() * Math.PI;
+  scene.add(p); swayPlants.push(p);
+}
+
+/* ============ 香蒲 ============ */
+function makeBlade(height, width) {
+  const shape = new THREE.Shape();
+  shape.moveTo(-width * 0.5, 0);
+  shape.quadraticCurveTo(-width * 0.28, height * 0.6, 0, height);
+  shape.quadraticCurveTo(width * 0.28, height * 0.6, width * 0.5, 0);
+  shape.closePath();
+  const geo = new THREE.ShapeGeometry(shape, 8);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) pos.setZ(i, 0.18 * Math.pow(pos.getY(i) / height, 2));
+  pos.needsUpdate = true; geo.computeVertexNormals();
+  return geo;
+}
+function makeCattail(h) {
+  const { group, top, segs } = makeChainedStem(h, 6, 0.014, 0.026, stemMat, Math.random() * Math.PI * 2, rand(0.02, 0.05));
+  const catkin = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.034, 0.3, 12), catkinMat);
+  catkin.position.y = 0.15; top.add(catkin);
+  const tip = new THREE.Mesh(new THREE.ConeGeometry(0.018, 0.1, 8), stemMat);
+  tip.position.y = 0.35; top.add(tip);
+  const bladeN = 3 + Math.floor(Math.random() * 2);
+  for (let i = 0; i < bladeN; i++) {
+    const bh = rand(0.5, 0.85);
+    const blade = new THREE.Mesh(makeBlade(bh, rand(0.05, 0.08)), bladeMat);
+    blade.position.set((Math.random() - 0.5) * 0.08, 0, (Math.random() - 0.5) * 0.08);
+    blade.rotation.y = Math.random() * Math.PI; blade.rotation.z = (Math.random() - 0.5) * 0.35;
+    group.add(blade);
+  }
+  group.userData = { segs, phase: Math.random() * 6.28, freq: rand(0.9, 1.3), swayScale: rand(0.9, 1.4) };
+  return group;
+}
+for (let c = 0; c < 3; c++) {
+  const spot = findSpot(4, 8.5, 1.5);   // 簇心，留出 1.5 半径占地
+  for (let i = 0; i < 4; i++) {
+    const a = Math.random() * Math.PI * 2, rr = 0.2 + Math.random() * 1.0;
+    const ct = makeCattail(rand(1.0, 1.8));
+    ct.position.set(spot.x + Math.cos(a) * rr, 0, spot.z + Math.sin(a) * rr);
+    ct.rotation.y = Math.random() * Math.PI;
+    scene.add(ct); swayPlants.push(ct);
+  }
+}
+
+/* ============ 雨滴系统 ============ */
+let nextSpawn = 0.4;
+function spawnDrop(time) {
+  let idx = 0, oldest = Infinity;
+  for (let i = 0; i < MAX_DROPS; i++) {
+    const age = time - drops[i].z;
+    if (age > 9.0) { idx = i; break; }
+    if (drops[i].z < oldest) { oldest = drops[i].z; idx = i; }
+  }
+  const r = 6;
+  drops[idx].set((Math.random() * 2 - 1) * r, (Math.random() * 2 - 1) * r, time, 0.13 + Math.random() * 0.16);
+}
+
+function swayPlant(grp, t) {
+  const u = grp.userData;
+  const swaySegs = (segs, phaseOff) => {
+    if (!segs) return;
+    for (let i = 0; i < segs.length; i++) {
+      const f = (i + 1) / segs.length;
+      const amp = (0.012 + 0.05 * f) * u.swayScale;
+      segs[i].rotation.z = segs[i].userData.baseZ + Math.sin(t * u.freq + u.phase + phaseOff + i * 0.6) * amp;
+      segs[i].rotation.x = segs[i].userData.baseX + Math.cos(t * u.freq * 0.8 + u.phase + phaseOff + i * 0.6) * amp * 0.6;
+    }
+  };
+  swaySegs(u.segs, 0);
+  swaySegs(u.extra, 1.2);
+}
+
+const _qD = new THREE.Quaternion();
+const _gD = new THREE.Vector3();
+function updateDroplets(plant, dt) {
+  const u = plant.userData;
+  if (!u.movers || !u.leaf) return;
+  plant.updateMatrixWorld(true);
+  u.leaf.getWorldQuaternion(_qD); _qD.invert();
+  _gD.set(0, -1, 0).applyQuaternion(_qD);  // 重力投影到叶面局部坐标 → 下坡方向
+  const gx = _gD.x, gz = _gD.z, R = u.leafRadius;
+  const damp = Math.exp(-0.6 * dt);
+  for (const m of u.movers) {
+    m.vx += (gx * 1.1 + (Math.random() - 0.5) * 0.04) * dt;
+    m.vz += (gz * 1.1 + (Math.random() - 0.5) * 0.04) * dt;
+    m.vx *= damp; m.vz *= damp;
+    m.x += m.vx * dt * 4;
+    m.z += m.vz * dt * 4;
+    if (Math.sqrt(m.x * m.x + m.z * m.z) / R > 0.86) {  // 滚到叶缘 → 重新落回中心
+      m.x = rand(-0.12, 0.12) * R; m.z = rand(-0.12, 0.12) * R;
+      m.vx = rand(-0.02, 0.02); m.vz = rand(-0.02, 0.02);
+    }
+    const ang = Math.atan2(m.z, m.x);
+    const rr = Math.min(1, Math.sqrt(m.x * m.x + m.z * m.z) / R);
+    m.bead.position.set(m.x, leafY(rr, ang) + m.bs * 0.7, m.z);
+  }
+}
+
+/* ============ 昼夜系统 ============ */
+let dayHour = 8;
+let autoDay = false;
+const daySpeed = 0.6; // 每秒推进的小时数
+const hourSlider = document.getElementById('hourSlider');
+const hourLabel = document.getElementById('hourLabel');
+const autoDayChk = document.getElementById('autoDay');
+hourSlider.addEventListener('input', () => { dayHour = parseFloat(hourSlider.value); });
+autoDayChk.addEventListener('change', () => { autoDay = autoDayChk.checked; });
+
+function fmtHour(h) {
+  const hh = Math.floor(h % 24), mm = Math.floor((h * 60) % 60);
+  return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+}
+function sunDirFromHour(h) {
+  const a = (h - 6) / 12 * Math.PI;          // 6h→0, 12h→π/2, 18h→π
+  return new THREE.Vector3(Math.cos(a), Math.sin(a), 0.28).normalize();
+}
+const dayCol = new THREE.Color(1.0, 0.96, 0.88);
+const nightCol = new THREE.Color(0.30, 0.40, 0.60);
+const duskCol = new THREE.Color(1.0, 0.50, 0.22);
+const tmpCol = new THREE.Color();
+function updateDayLight() {
+  const sd = sunDirFromHour(dayHour);
+  SUN_DIR.copy(sd);
+  waterUniforms.uSunDir.value.copy(sd);
+  skyMat.uniforms.uSunDir.value.copy(sd);
+  sunLight.position.copy(sd).multiplyScalar(10);
+  const sy = sd.y;
+  const day = smoothstep(-0.05, 0.20, sy);
+  const dusk = smoothstep(0.28, 0.0, sy) * smoothstep(-0.15, 0.02, sy);
+  tmpCol.copy(nightCol).lerp(dayCol, day).lerp(duskCol, dusk * 0.6);
+  sunLight.color.copy(tmpCol);
+  sunLight.intensity = 0.12 + day * 1.1 + dusk * 0.25;
+  ambient.intensity = 0.22 + day * 0.45;
+  ambient.color.copy(nightCol).lerp(dayCol, day);
+  hourLabel.textContent = fmtHour(dayHour);
+  hourSlider.value = dayHour;
+}
+
+/* ============ 动画循环 ============ */
+const clock = new THREE.Clock();
+let lastT = 0;
+function animate() {
+  const t = clock.getElapsedTime();
+  const dt = t - lastT; lastT = t;
+  waterUniforms.uTime.value = t;
+  if (t > nextSpawn) { spawnDrop(t); nextSpawn = t + 0.22 + Math.random() * 0.55; }
+  for (let i = 0; i < swayPlants.length; i++) swayPlant(swayPlants[i], t);
+  for (let i = 0; i < swayPlants.length; i++) updateDroplets(swayPlants[i], dt);
+  if (autoDay) { dayHour = (dayHour + daySpeed * dt) % 24; }
+  updateDayLight();
+  skyDome.position.copy(camera.position);
+  controls.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+updateDayLight();
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
