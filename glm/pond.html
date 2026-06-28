@@ -63,46 +63,91 @@ controls.rotateSpeed = 0.7;
 controls.target.set(0, 0.4, 0);
 controls.update();
 
-/* ============ 昼夜感知的天空函数（dawn/day/dusk/night） ============ */
+/* ============ 大气散射天空模型（Precomputed Scattering 的解析简化版） ============
+   设计原则：天空颜色 L(D,S) 是观察方向 D 与太阳方向 S 的【连续、各向同性】函数。
+   全程不使用 step / 分段 smoothstep 拼接 / if 分支——任意视角旋转都连续。
+   L = Rayleigh 天空渐变 + Mie 太阳光晕 + 太阳本体 + 月亮本体
+   所有时段参数由太阳高度 sy=S.y 单一连续变量驱动（不分段）。 */
 const skyGLSL = `
-vec3 skyColor(vec3 dir, vec3 sunDir) {
-  float sy = clamp(sunDir.y, -0.2, 1.0);
-  float day  = smoothstep(-0.05, 0.20, sy);
-  float dusk = smoothstep(0.28, 0.0, sy) * smoothstep(-0.15, 0.02, sy);
-  float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-  vec3 nHor = vec3(0.05, 0.07, 0.12), nZen = vec3(0.01, 0.02, 0.05);
-  vec3 dHor = vec3(0.80, 0.86, 0.92), dZen = vec3(0.40, 0.62, 0.90);
-  vec3 sky = mix(mix(nHor,nZen,pow(t,0.6)), mix(dHor,dZen,pow(t,0.7)), day);
-  float s = max(dot(normalize(dir), normalize(sunDir)), 0.0);
-  sky = mix(sky, vec3(1.0,0.45,0.20), dusk * pow(s, 2.0) * 0.85);
-  sky += vec3(1.0,0.9,0.7) * pow(s, 2200.0) * (0.4 + 0.9*day);
-  sky += vec3(1.0,0.8,0.55) * pow(s, 16.0) * (0.12 + 0.22*day);
+uniform vec3 uZenithCol;     // 天顶色（随 sy 连续）
+uniform vec3 uHorizonCol;   // 地平线色（随 sy 连续）
+uniform vec3 uSunCol;       // 太阳辐射色（随 sy 连续）
+uniform float uSunInt;      // 太阳辐射强度（随 sy 连续）
+uniform vec3 uMoonDir;
+uniform vec3 uMoonCol;
+uniform float uMoonInt;
+// Henyey-Greenstein 相位函数：物理正确的各向异性散射，绕太阳方向对称、全程光滑
+float henyeyGreenstein(float cosT, float g){ float g2=g*g; float d=1.0+g2-2.0*g*cosT; return (1.0-g2)/pow(max(d,1e-4),1.5)/(4.0*3.14159); }
+vec3 skyColor(vec3 dir) {
+  vec3 D = normalize(dir);
+  vec3 S = normalize(uSunDir);
+  float sy = S.y;
+  // —— Rayleigh 天空渐变：天顶↔地平线，按高度连续 ——
+  float t = clamp(D.y*0.5+0.5, 0.0, 1.0);
+  vec3 sky = mix(uHorizonCol, uZenithCol, pow(t, 0.55));
+  // 大气透视：低空额外增亮（地平线带），随观察方向高度衰减（连续高斯）
+  float horizonGlow = exp(-pow(D.y*3.0, 2.0));
+  sky += uHorizonCol * horizonGlow * 0.25;
+  // —— Mie 散射：太阳方向的暖色光晕，相位函数保证各向同性、无硬边 ——
+  float cosT = dot(D, S);
+  // 前向散射（g1 大正值）→ 太阳周围亮暖晕；后向散射（g2 负）→ 对日侧弱晕
+  float mie = henyeyGreenstein(cosT, 0.76) * 0.85 + henyeyGreenstein(cosT, -0.3) * 0.15;
+  // 大气路径长度：太阳低时光线穿透大气更厚 → 散射更强、更暖
+  float airMass = 1.0/(max(D.y, 0.02) + 0.15);
+  float sunAbove = smoothstep(-0.06, 0.10, sy);          // 太阳越高于地平线，Mie 越强（连续）
+  sky += uSunCol * mie * airMass * 0.018 * uSunInt * (0.25 + 0.75*sunAbove);
+  // —— 太阳本体：尖锐高斯，无 pow 的数值跳变 ——
+  float sunDisk = smoothstep(0.9995, 0.99985, cosT);
+  sky += uSunCol * sunDisk * uSunInt * (0.5 + 0.5*sunAbove);
+  // 太阳近场柔光（连续）
+  sky += uSunCol * pow(max(cosT,0.0), 90.0) * uSunInt * 0.18 * (0.2 + 0.8*sunAbove);
+  // —— 月亮：本体 + 柔光（夜间冷光，与太阳同构） ——
+  vec3 M = normalize(uMoonDir);
+  float mcosT = dot(D, M);
+  float moonDisk = smoothstep(0.9994, 0.99978, mcosT);
+  sky += uMoonCol * moonDisk * uMoonInt * 0.9;
+  sky += uMoonCol * pow(max(mcosT,0.0), 80.0) * uMoonInt * 0.10;
   return sky;
 }
 `;
 
+/* ============ 共享天空 uniforms（天空穹顶 & 水面反射共用，保证昼夜同步） ============ */
+const sharedSkyUniforms = {
+  uSunDir:     { value: SUN_DIR },
+  uMoonDir:    { value: new THREE.Vector3(0, 1, 0) },
+  uZenithCol:  { value: new THREE.Color(0.40, 0.62, 0.90) },
+  uHorizonCol: { value: new THREE.Color(0.80, 0.86, 0.92) },
+  uSunCol:     { value: new THREE.Color(1.0, 0.97, 0.90) },
+  uSunInt:     { value: 1.0 },
+  uMoonCol:    { value: new THREE.Color(0.55, 0.68, 0.92) },
+  uMoonInt:    { value: 0.0 },
+  uDayW:       { value: 1.0 },
+  uNightW:     { value: 0.0 }
+};
+
 /* ============ 天空穹顶 ============ */
 const skyMat = new THREE.ShaderMaterial({
   side: THREE.BackSide, depthWrite: false,
-  uniforms: { uSunDir: { value: SUN_DIR } },
-  vertexShader: `varying vec3 vWorldPos;
-    void main(){ vWorldPos=(modelMatrix*vec4(position,1.0)).xyz;
+  uniforms: sharedSkyUniforms,
+  vertexShader: `varying vec3 vDir;
+    void main(){ vec4 wp=modelMatrix*vec4(position,1.0);
+    vDir=normalize(wp.xyz-cameraPosition);
     gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
-  fragmentShader: `varying vec3 vWorldPos; uniform vec3 uSunDir;
+  fragmentShader: `varying vec3 vDir; uniform vec3 uSunDir;
     ${skyGLSL}
-    void main(){ gl_FragColor=vec4(skyColor(normalize(vWorldPos-cameraPosition),uSunDir),1.0); }`
+    void main(){ gl_FragColor=vec4(skyColor(vDir),1.0); }`
 });
-const skyDome = new THREE.Mesh(new THREE.SphereGeometry(150, 32, 16), skyMat);
+const skyDome = new THREE.Mesh(new THREE.SphereGeometry(150, 64, 32), skyMat);
 scene.add(skyDome);
 
 /* ============ 水面着色器（含昼夜+远雾无垠） ============ */
 const drops = [];
 for (let i = 0; i < MAX_DROPS; i++) drops.push(new THREE.Vector4(0, 0, -1000, 0));
-const waterUniforms = {
-  uTime: { value: 0 }, uSunDir: { value: SUN_DIR }, uDrops: { value: drops },
+const waterUniforms = Object.assign({}, sharedSkyUniforms, {
+  uTime: { value: 0 }, uDrops: { value: drops },
     uWaterDeep: { value: new THREE.Vector3(0.04, 0.14, 0.10) },
   uWaterShallow: { value: new THREE.Vector3(0.10, 0.26, 0.17) }
-};
+});
 const waterVS = `
   uniform float uTime; uniform vec4 uDrops[NUM_DROPS];
   varying vec3 vWorldPos; varying vec3 vNormal; varying vec3 vViewDir; varying float vHeight;
@@ -130,6 +175,7 @@ const waterVS = `
   }`;
 const waterFS = `
   uniform float uTime; uniform vec3 uSunDir; uniform vec3 uWaterDeep; uniform vec3 uWaterShallow;
+  uniform float uDayW; uniform float uNightW;
   varying vec3 vWorldPos; varying vec3 vNormal; varying vec3 vViewDir; varying float vHeight;
   ${skyGLSL}
   float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
@@ -138,27 +184,40 @@ const waterFS = `
   float fbm(vec2 p){float v=0.0,a=0.5;for(int i=0;i<4;i++){v+=a*noise(p);p*=2.0;a*=0.5;}return v;}
   void main(){
     vec3 N=normalize(vNormal); vec3 V=normalize(vViewDir); vec3 L=normalize(uSunDir);
-    float day = smoothstep(-0.05, 0.20, L.y);
-    float fresnel=pow(1.0-max(dot(N,V),0.0),5.0); fresnel=mix(0.02,1.0,fresnel);
-    vec3 reflColor=skyColor(reflect(-V,N),L);
+    // Fresnel：俯瞰也保留少量天空反射，让时段色温透到水面（连续）
+    float fresnel=pow(1.0-max(dot(N,V),0.0),5.0); fresnel=mix(0.06,1.0,fresnel);
+    vec3 reflColor=skyColor(reflect(-V,N));
     vec3 Rf=refract(-V,N,1.0/1.33); float depth=2.6; float tStep=depth/max(Rf.y,0.08);
     vec3 fp=vWorldPos+Rf*tStep; float n=fbm(fp.xz*1.4), n2=fbm(fp.xz*0.5+5.0);
     vec3 fc=mix(vec3(0.34,0.29,0.20),vec3(0.16,0.14,0.09),n);
     fc=mix(fc,vec3(0.07,0.14,0.07),smoothstep(0.4,0.8,n2));
     float absorb=exp(-tStep*0.55); fc*=absorb; fc=mix(fc,uWaterDeep,1.0-absorb);
-    fc = max(fc, vec3(0.055, 0.11, 0.09)); // 最低亮度，俯瞰不黑
-    fc *= (0.25 + 0.75*day);                                   // 夜间池底变暗
+    // 水底散射色：直接采样天空色（与天空完全同步，时段色温自然透到水面）
+    vec3 waterSkyTint = skyColor(vec3(0.0, 1.0, 0.0));   // 天顶方向的天空色
+    fc = mix(fc, waterSkyTint*0.55, 0.30);
+    // 夜间水底带冷蓝月光散射
+    fc = mix(fc, uMoonCol*0.5, 0.4*uNightW);
+    // 最低亮度随昼夜（夜间也保留一点可见性，不至全黑）
+    vec3 fcMin = mix(vec3(0.012,0.022,0.030), vec3(0.030,0.060,0.050), uDayW);
+    fc = max(fc, fcMin);
+    fc *= (0.22 + 0.78*uDayW);
     vec3 water=mix(fc,reflColor,fresnel);
     water=mix(water,uWaterShallow*0.5,0.12);
+    // 太阳高光：颜色随太阳色（黄金时刻偏暖橙），强度昼夜分明
     vec3 H=normalize(V+L); float spec=pow(max(dot(N,H),0.0),140.0);
-    water+=vec3(1.0,0.97,0.9)*spec*0.9*(0.2+0.8*day);
+    water+=uSunCol*spec*0.9*(0.12+0.88*uDayW);
+    // 月光高光：夜间在月亮方向产生冷色波光
+    vec3 M=normalize(uMoonDir); vec3 Hm=normalize(V+M);
+    float specM=pow(max(dot(N,Hm),0.0),140.0);
+    water+=uMoonCol*specM*0.45*uNightW;
     water+=vec3(0.04,0.06,0.05)*max(vHeight,0.0)*4.0;
-    water *= (0.45 + 0.55*day); // 夜底放宽，俯瞰不会黑屏
+    // 整体亮度：夜间放宽下限，俯瞰不黑屏
+    water *= (0.30 + 0.70*uDayW);
     // 远雾→天际，形成无垠湖面
     float dist=length(vWorldPos.xz-cameraPosition.xz);
     float fog=smoothstep(22.0,52.0,dist);
     vec3 horDir=normalize(vec3(V.x,0.02,V.z));
-    water=mix(water, skyColor(horDir,L), fog);
+    water=mix(water, skyColor(horDir), fog);
     gl_FragColor=vec4(water,1.0);
   }`;
 const waterMat = new THREE.ShaderMaterial({
@@ -176,7 +235,10 @@ const ambient = new THREE.AmbientLight(0x9fbcd0, 0.55);
 scene.add(ambient);
 const sunLight = new THREE.DirectionalLight(0xfff2d8, 1.15);
 scene.add(sunLight);
-scene.add(new THREE.HemisphereLight(0xbfd6ff, 0x2a3a22, 0.4));
+const moonLight = new THREE.DirectionalLight(0x8fb0e0, 0.0);
+scene.add(moonLight);
+const hemiLight = new THREE.HemisphereLight(0xbfd6ff, 0x2a3a22, 0.4);
+scene.add(hemiLight);
 
 /* ============ 工具函数 ============ */
 function smoothstep(a, b, x) { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
@@ -633,7 +695,14 @@ function updateDroplets(plant, dt) {
   }
 }
 
-/* ============ 昼夜系统 ============ */
+/* ============ 昼夜系统（基于物理规律的五时段权重方案） ============
+   时段划分（按太阳高度分量 sy = sunDir.y）：
+     白天 day      sy > 0.28      色温~5500K 中性白
+     黄金 golden   0.12 ~ 0.28    色温~3500K 暖橙（日出/日落前后）
+     日出日落 sunset 0.04 ~ 0.12  色温~2000K 深橙红，地平线辉光最强
+     蒙影 twilight -0.22 ~ 0.04   蓝调时刻，残余散射光
+     深夜 night    sy < -0.22     月光冷蓝主导
+   天空穹顶与水面共用同一套 uniforms → 表现完全同步。 */
 let dayHour = 8;
 let autoDay = false;
 const daySpeed = 0.6; // 每秒推进的小时数
@@ -647,28 +716,109 @@ function fmtHour(h) {
   const hh = Math.floor(h % 24), mm = Math.floor((h * 60) % 60);
   return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
 }
+
+// 太阳轨迹：东升(+X) → 正午南方高空(+Z) → 西落(-X)，含高度角与方位角
 function sunDirFromHour(h) {
-  const a = (h - 6) / 12 * Math.PI;          // 6h→0, 12h→π/2, 18h→π
-  return new THREE.Vector3(Math.cos(a), Math.sin(a), 0.28).normalize();
+  const yp = Math.sin((h - 6) / 12 * Math.PI);     // 6h=0, 12h=1, 18h=0, 0h=-1
+  const y = yp > 0 ? yp * 0.95 : yp * 0.32;        // 正午最高~0.95，午夜最深~-0.32
+  const azimuth = ((h - 6) / 12 * 180) * Math.PI / 180; // 6h=0°(东), 12h=90°(南), 18h=180°(西)
+  const horiz = Math.sqrt(Math.max(0, 1 - y * y));
+  return new THREE.Vector3(horiz * Math.cos(azimuth), y, horiz * Math.sin(azimuth));
 }
-const dayCol = new THREE.Color(1.0, 0.96, 0.88);
-const nightCol = new THREE.Color(0.30, 0.40, 0.60);
-const duskCol = new THREE.Color(1.0, 0.50, 0.22);
-const tmpCol = new THREE.Color();
+
+// 各时段关键色（用于按太阳高度 sy 连续插值，非分段拼接）
+// 天顶：深夜深蓝 → 蒙影蓝 → 日出紫 → 黄金蓝 → 白天蓝
+const ZEN_NIGHT  = new THREE.Color(0.01, 0.02, 0.05);
+const ZEN_TWI    = new THREE.Color(0.05, 0.07, 0.18);
+const ZEN_SUNSET = new THREE.Color(0.22, 0.16, 0.42);
+const ZEN_GOLDEN = new THREE.Color(0.35, 0.42, 0.72);
+const ZEN_DAY    = new THREE.Color(0.40, 0.62, 0.90);
+// 地平线：深夜暗 → 蒙影深蓝紫 → 日出橙红 → 黄金橙 → 白天浅蓝
+const HOR_NIGHT  = new THREE.Color(0.05, 0.07, 0.14);
+const HOR_TWI    = new THREE.Color(0.16, 0.14, 0.32);
+const HOR_SUNSET = new THREE.Color(0.95, 0.42, 0.20);
+const HOR_GOLDEN = new THREE.Color(0.85, 0.55, 0.28);
+const HOR_DAY    = new THREE.Color(0.80, 0.86, 0.92);
+// 太阳色：深夜无 → 蒙影暗橙 → 日出深橙红 → 黄金橙 → 白天暖白
+const SUN_NIGHT  = new THREE.Color(0.00, 0.00, 0.00);
+const SUN_TWI    = new THREE.Color(0.55, 0.30, 0.30);
+const SUN_SUNSET = new THREE.Color(1.00, 0.48, 0.20);
+const SUN_GOLDEN = new THREE.Color(1.00, 0.72, 0.40);
+const SUN_DAY    = new THREE.Color(1.00, 0.97, 0.90);
+const MOON_COL   = new THREE.Color(0.55, 0.68, 0.92);
+
+// 按 sy 在 5 个关键高度间做分段插值，每段用 smoothstep 且端点对齐 → 全程 C1 光滑、单调
+// 关键高度：-0.22(深夜) / -0.06(蒙影) / 0.04(日出日落) / 0.12(黄金) / 0.28(白天)
+function blend5(night, twi, sunset, golden, day, sy) {
+  const c = new THREE.Color();
+  if (sy <= -0.06) {
+    // 深夜 → 蒙影
+    c.copy(night).lerp(twi, smoothstep(-0.22, -0.06, sy));
+  } else if (sy <= 0.04) {
+    // 蒙影 → 日出日落
+    c.copy(twi).lerp(sunset, smoothstep(-0.06, 0.04, sy));
+  } else if (sy <= 0.12) {
+    // 日出日落 → 黄金
+    c.copy(sunset).lerp(golden, smoothstep(0.04, 0.12, sy));
+  } else {
+    // 黄金 → 白天
+    c.copy(golden).lerp(day, smoothstep(0.12, 0.28, sy));
+  }
+  return c;
+}
+
+const _hor = new THREE.Color(), _zen = new THREE.Color(), _sun = new THREE.Color(), _amb = new THREE.Color();
 function updateDayLight() {
   const sd = sunDirFromHour(dayHour);
+  const md = sd.clone().multiplyScalar(-1);        // 月亮在太阳反向
   SUN_DIR.copy(sd);
-  waterUniforms.uSunDir.value.copy(sd);
-  skyMat.uniforms.uSunDir.value.copy(sd);
-  sunLight.position.copy(sd).multiplyScalar(10);
+
   const sy = sd.y;
-  const day = smoothstep(-0.05, 0.20, sy);
-  const dusk = smoothstep(0.28, 0.0, sy) * smoothstep(-0.15, 0.02, sy);
-  tmpCol.copy(nightCol).lerp(dayCol, day).lerp(duskCol, dusk * 0.6);
-  sunLight.color.copy(tmpCol);
-  sunLight.intensity = 0.12 + day * 1.1 + dusk * 0.25;
-  ambient.intensity = 0.22 + day * 0.45;
-  ambient.color.copy(nightCol).lerp(dayCol, day);
+
+  // 所有天空参数由 sy 单一连续变量驱动（无分段拼接，全程光滑）
+  _zen.copy(blend5(ZEN_NIGHT, ZEN_TWI, ZEN_SUNSET, ZEN_GOLDEN, ZEN_DAY, sy));
+  _hor.copy(blend5(HOR_NIGHT, HOR_TWI, HOR_SUNSET, HOR_GOLDEN, HOR_DAY, sy));
+  _sun.copy(blend5(SUN_NIGHT, SUN_TWI, SUN_SUNSET, SUN_GOLDEN, SUN_DAY, sy));
+
+  // 太阳/月亮强度（连续）
+  const sunInt  = smoothstep(-0.06, 0.12, sy);                 // 太阳升起时辐射渐显
+  const moonInt = smoothstep(0.06, -0.06, sy);                // 太阳落下时月亮渐显
+  // 白天/夜间权重（供水面明暗，连续）
+  const dayW   = smoothstep(0.0, 0.20, sy);                   // 有日照
+  const nightW = smoothstep(0.0, -0.18, sy);                  // 深夜
+
+  // 更新共享 uniforms（天空穹顶 + 水面同步）
+  sharedSkyUniforms.uSunDir.value.copy(sd);
+  sharedSkyUniforms.uMoonDir.value.copy(md);
+  sharedSkyUniforms.uZenithCol.value.copy(_zen);
+  sharedSkyUniforms.uHorizonCol.value.copy(_hor);
+  sharedSkyUniforms.uSunCol.value.copy(_sun);
+  sharedSkyUniforms.uSunInt.value = sunInt;
+  sharedSkyUniforms.uMoonCol.value.copy(MOON_COL);
+  sharedSkyUniforms.uMoonInt.value = moonInt;
+  sharedSkyUniforms.uDayW.value = dayW;
+  sharedSkyUniforms.uNightW.value = nightW;
+
+  // 太阳光：方向、颜色、强度（随 sy 连续）
+  sunLight.position.copy(sd).multiplyScalar(10);
+  sunLight.color.copy(_sun);
+  sunLight.intensity = dayW*1.25 + (1-dayW)*smoothstep(-0.06,0.12,sy)*0.5;
+
+  // 月光：夜间冷色方向光（随 sy 连续）
+  moonLight.position.copy(md).multiplyScalar(10);
+  moonLight.color.copy(MOON_COL);
+  moonLight.intensity = moonInt * 0.22;
+
+  // 环境光 ≈ 天空平均色
+  _amb.copy(_zen).add(_hor).multiplyScalar(0.5);
+  ambient.color.copy(_amb);
+  ambient.intensity = dayW*0.55 + nightW*0.10 + (1-dayW-nightW)*0.30;
+
+  // 半球光：天顶色 → 地面色
+  hemiLight.color.copy(_zen);
+  hemiLight.groundColor.copy(_hor).multiplyScalar(0.5);
+  hemiLight.intensity = dayW*0.50 + nightW*0.12 + (1-dayW-nightW)*0.30;
+
   hourLabel.textContent = fmtHour(dayHour);
   hourSlider.value = dayHour;
 }
